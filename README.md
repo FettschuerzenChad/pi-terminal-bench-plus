@@ -16,6 +16,13 @@ Then restart pi or run `/reload`.
 - **Python 3.10+** and **bash**
 - *Optional:* `numpy`, `pandas`, `sympy`, `word2number` — a handful of ported Terminal-Bench tasks use these. The verify scripts auto-install on demand, so you usually don't have to care.
 
+### Windows (native, no WSL)
+
+- **Git for Windows** (Git Bash) is required — verify scripts use bash syntax (heredocs, `&&`). Pi resolves `C:\Program Files\Git\bin\bash.exe` automatically.
+- Python discovery order: `BENCH_PYTHON` env override → active conda (`CONDA_PREFIX`) → `py -3` → `python`/`python3` on PATH → common install dirs. Microsoft Store alias stubs are rejected. Set `BENCH_PYTHON=C:\path\to\python.exe` if auto-discovery misses your interpreter. `BENCH_BASH` overrides the shell.
+- Workspaces are created with Node's `fs.mkdtempSync` under `%TMPDIR%`, so spaces and unicode paths are safe.
+- Run `/bench-doctor` — it reports OS, node, bash, resolved python, workspace round-trip, process cleanup, optional deps, and model, separating warnings from blocking errors.
+
 Runs against any model pi has configured — local (OMLX, LM Studio, Ollama) or remote (Anthropic, OpenAI). Defaults to your active model; append `provider/model` to any command to override.
 
 ## Commands
@@ -91,3 +98,13 @@ Each task has a `timeout` (default 180s; harder tasks use 240s or 360s). If a co
 ## Contributing
 
 PRs welcome. Terminal-Bench has 241 Docker-based tasks; we've ported a subset that runs without Docker and will expand over time.
+
+## Behavioral changes vs upstream 1.0.7 (Windows compatibility pass)
+
+- Temp workspaces created via `fs.mkdtempSync` (prefix `pi-bench.` kept) instead of shell `mktemp`; real fs errors are reported.
+- File-change detection is now a recursive workspace snapshot diff (created/modified/deleted). Fixes upstream issue #2: codegen tasks that only create files no longer fail with "Agent made no changes". Each result's verify output appends a `[changed: N created, N modified, N deleted]` note.
+- `python3` in verify commands is bound to the discovered 3.10+ interpreter via a bash function; `$BENCH_WORK_DIR` is substituted as a quoted shell path (spaces/unicode safe). Test assertions, expected results and scoring are unchanged.
+- If `/bench-run provider/model` differs from the active session model, a warning is shown and results record the model actually used.
+- Process cleanup is platform-aware: tracked-PID tree kills (taskkill /T on Windows, process groups on unix); the Windows stray sweep matches only command lines containing `pi-bench.`. Unix pgrep/lsof behavior unchanged.
+- Known limitation (Windows): a process whose command line never mentions the workspace and whose only link is its cwd is not reachable via CIM queries; agent tool commands (`bash -c "cd <dir> && ..."`) always match, and harness-spawned children are killed by tracked PID.
+- Tasks share one pi session (no per-task context isolation) — unchanged from upstream.

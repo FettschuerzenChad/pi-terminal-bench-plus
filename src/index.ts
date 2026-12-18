@@ -1,23 +1,45 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, appendFileSync, existsSync, rmSync } from "node:fs";
-import { createHash } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import {
+	WORKDIR_PREFIX,
+	createBenchWorkspace,
+	isOwnedWorkDir,
+	resolveBash,
+	bashVersion,
+	detectPython,
+	runTracked,
+	killProcessTree,
+	killProcessesInDir,
+	killStrayBenchProcesses,
+	snapshotDir,
+	diffSnapshots,
+	buildVerifyCommand,
+	runPythonCode,
+	type BashInfo,
+	type PythonInfo,
+} from "./platform.ts";
+import {
+	MetricsCollector,
+	aggregateRunMetrics,
+	formatFinalSummary,
+	formatRunMetricsLine,
+	round3,
+	type TaskMetrics,
+} from "./metrics.ts";
 
 const PACKAGE_DIR = path.resolve(__dirname, "..");
 const TASKS_DIR = path.join(PACKAGE_DIR, "tasks");
-const STATE_DIR = path.join(process.env.HOME ?? ".", ".pi", "agent", "pi-terminal-bench");
+// HOME is unset on native Windows; USERPROFILE is the equivalent.
+const STATE_DIR = path.join(process.env.HOME ?? process.env.USERPROFILE ?? ".", ".pi", "agent", "pi-terminal-bench");
 const RESULTS_DIR = path.join(STATE_DIR, "results");
 const STATUS_KEY = "terminal-bench";
 
-// All benchmark workspaces are named with this prefix so cleanup can
-// target only directories we created. `mktemp -d -t pi-bench` produces
-// $TMPDIR/pi-bench.XXXXXX on macOS — distinct from generic tmp.XXXXXX
-// paths that git, homebrew, xcode, and other tools create.
-const WORKDIR_PREFIX = "pi-bench";
-
-// Registry of in-flight workspaces, persisted so a crashed pi session's
-// orphans can be recovered by /bench-cleanup on the next run.
-const REGISTRY_FILE = path.join(STATE_DIR, "active-workdirs.txt");
+// All benchmark workspaces are named with this prefix so cleanup can target
+// only directories we created. Created with fs.mkdtempSync (native) instead
+// of shell `mktemp`, whose `-t` semantics differ across BSD/GNU/Git Bash.
+const VERIFY_TIMEOUT_MS = 30000;
 
 interface TaskDef {
 	name: string;
@@ -37,6 +59,11 @@ interface TaskResult {
 	verify_output: string;
 	model: string;
 	timestamp: string;
+	// New metrics (null when unavailable; legacy JSON files simply lack them).
+	duration_seconds?: number | null;
+	output_tokens?: number | null;
+	inference_duration_seconds?: number | null;
+	tokens_per_second?: number | null;
 }
 
 // Category definitions
@@ -110,19 +137,12 @@ function formatCategorySummary(): string {
 /** Workspaces currently owned by a running task. Swept on session shutdown. */
 const activeWorkDirs = new Set<string>();
 
-/** Only treat a path as benchmark-owned if it carries our prefix. */
-function isOwnedWorkDir(dir: string): boolean {
-	if (!dir) return false;
-	const base = path.basename(dir);
-	return base.startsWith(`${WORKDIR_PREFIX}.`);
-}
-
 function registerWorkDir(dir: string): void {
 	if (!isOwnedWorkDir(dir)) return;
 	activeWorkDirs.add(dir);
 	try {
 		mkdirSync(STATE_DIR, { recursive: true });
-		appendFileSync(REGISTRY_FILE, dir + "\n");
+		appendFileSync(path.join(STATE_DIR, "active-workdirs.txt"), dir + "\n");
 	} catch {
 		// Best-effort; registry is a recovery aid, not a correctness invariant.
 	}
@@ -131,11 +151,12 @@ function registerWorkDir(dir: string): void {
 function unregisterWorkDir(dir: string): void {
 	activeWorkDirs.delete(dir);
 	try {
-		if (!existsSync(REGISTRY_FILE)) return;
-		const remaining = readFileSync(REGISTRY_FILE, "utf-8")
+		const registry = path.join(STATE_DIR, "active-workdirs.txt");
+		if (!existsSync(registry)) return;
+		const remaining = readFileSync(registry, "utf-8")
 			.split("\n")
 			.filter((line) => line && line !== dir);
-		writeFileSync(REGISTRY_FILE, remaining.length ? remaining.join("\n") + "\n" : "");
+		writeFileSync(registry, remaining.length ? remaining.join("\n") + "\n" : "");
 	} catch {
 		// Best-effort
 	}
@@ -144,8 +165,9 @@ function unregisterWorkDir(dir: string): void {
 /** Read the persisted registry — used to recover orphans from crashed sessions. */
 function readRegistry(): string[] {
 	try {
-		if (!existsSync(REGISTRY_FILE)) return [];
-		return readFileSync(REGISTRY_FILE, "utf-8")
+		const registry = path.join(STATE_DIR, "active-workdirs.txt");
+		if (!existsSync(registry)) return [];
+		return readFileSync(registry, "utf-8")
 			.split("\n")
 			.map((l) => l.trim())
 			.filter((l) => l && isOwnedWorkDir(l));
@@ -154,61 +176,14 @@ function readRegistry(): string[] {
 	}
 }
 
-/**
- * Kill processes associated with `dir`. Finds roots two ways — argv references
- * the dir, or cwd is under the dir — then walks descendants with pgrep -P
- * before killing, so orphaned grandchildren (e.g. `python3 test_x.py` spawned
- * by `cd $DIR && python3 test_x.py`, whose argv no longer mentions the dir)
- * are caught before reparenting to launchd loses them.
- */
-async function killProcessesInDir(pi: ExtensionAPI, dir: string): Promise<void> {
-	if (!dir) return;
-	const script = `
-		set +e
-		dir=${JSON.stringify(dir)}
-		# macOS resolves /var/folders -> /private/var/folders for process cwd,
-		# so also match the realpath form.
-		dir_real=$(cd "$dir" 2>/dev/null && pwd -P || echo "$dir")
-		# Roots: argv mentions the dir, OR cwd is under the dir (either form).
-		roots=$(pgrep -f "$dir" 2>/dev/null; pgrep -f "$dir_real" 2>/dev/null)
-		cwd_roots=$(lsof -d cwd -Fpn 2>/dev/null | awk -v d1="$dir" -v d2="$dir_real" '
-			/^p/ { pid = substr($0, 2); next }
-			/^n/ { cwd = substr($0, 2); if (index(cwd, d1) == 1 || index(cwd, d2) == 1) print pid }
-		')
-		roots=$(printf '%s\\n%s\\n' "$roots" "$cwd_roots" | grep -E '^[0-9]+$' | sort -u)
-		[ -z "$roots" ] && exit 0
-		# Walk descendants BEFORE killing so reparenting doesn't drop them.
-		all="$roots"
-		frontier="$roots"
-		for _ in 1 2 3 4 5 6 7 8; do
-			[ -z "$frontier" ] && break
-			kids=$(printf '%s\\n' $frontier | xargs -n1 pgrep -P 2>/dev/null | grep -E '^[0-9]+$' | sort -u)
-			[ -z "$kids" ] && break
-			new=$(printf '%s\\n' $kids | grep -vxF -f <(printf '%s\\n' $all) 2>/dev/null)
-			[ -z "$new" ] && break
-			all=$(printf '%s\\n%s\\n' "$all" "$new" | sort -u)
-			frontier="$new"
-		done
-		printf '%s\\n' $all | xargs kill 2>/dev/null
-		sleep 0.5
-		printf '%s\\n' $all | xargs kill -9 2>/dev/null
-		exit 0
-	`;
-	try {
-		await pi.exec("bash", ["-lc", script], { timeout: 10000 });
-	} catch {
-		// Best-effort cleanup
-	}
-}
-
 /** Remove a temp workspace directory and drop it from the registry. */
 function cleanupWorkDir(dir: string): void {
 	unregisterWorkDir(dir);
 	// Only delete directories we own. The prefix guard is the single rule —
-	// we will never rm -rf a path without `pi-bench.` in its basename.
+	// we will never recursively delete a path without `pi-bench.` in its basename.
 	if (!isOwnedWorkDir(dir)) return;
 	try {
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 	} catch {
 		// Best-effort cleanup
 	}
@@ -216,6 +191,18 @@ function cleanupWorkDir(dir: string): void {
 
 export default function terminalBench(pi: ExtensionAPI) {
 	mkdirSync(RESULTS_DIR, { recursive: true });
+
+	// ── Benchmark metrics collection ────────────────────────────────────────
+	// One collector, subscribed ONCE at extension load — subscriptions never
+	// accumulate across runs. The collector is inactive between runs, so
+	// unrelated Pi conversations cannot contaminate benchmark measurements.
+	const collector = new MetricsCollector();
+	pi.on("before_provider_request", () => {
+		collector.onRequestStart();
+	});
+	pi.on("message_end", async (event: any) => {
+		collector.onAssistantMessage(event.message);
+	});
 
 	// ── /bench-list ──────────────────────────────────────────────────────
 	pi.registerCommand("bench-list", {
@@ -268,6 +255,18 @@ export default function terminalBench(pi: ExtensionAPI) {
 				return;
 			}
 
+			// The runner executes in the CURRENT session — it cannot switch models
+			// mid-session. If the requested model differs from the active one, say
+			// so explicitly and report the model actually used.
+			let effectiveModel = activeModel || requestedModel;
+			if (requestedModel && activeModel && requestedModel !== activeModel) {
+				ctx.ui.notify(
+					`WARNING: requested model '${requestedModel}' is not the active session model.\nRunning with active model '${activeModel}'. Switch models in Pi, then re-run.`,
+					"warning",
+				);
+				effectiveModel = activeModel;
+			}
+
 			// Resolve targets to task list — supports multiple task names, categories, or "all"
 			let tasks: TaskDef[] = [];
 			let runLabel: string = targets.join(" ");
@@ -301,6 +300,23 @@ export default function terminalBench(pi: ExtensionAPI) {
 				return;
 			}
 
+			// Blocking prerequisites, checked once up front.
+			const bash = resolveBash();
+			if (!bash) {
+				ctx.ui.notify("No bash shell found (need Git Bash on Windows, /bin/bash on unix). Set BENCH_BASH to override.", "error");
+				return;
+			}
+			const python = detectPython();
+			if (!python) {
+				ctx.ui.notify(
+					"No functional Python 3.10+ interpreter found.\n" +
+					"Tried: BENCH_PYTHON env, active conda (CONDA_PREFIX), py -3, python/python3 on PATH, common install dirs.\n" +
+					"Set BENCH_PYTHON to an explicit interpreter path if auto-discovery misses it.",
+					"error",
+				);
+				return;
+			}
+
 			const results: TaskResult[] = [];
 			let passed = 0;
 			let failed = 0;
@@ -309,11 +325,19 @@ export default function terminalBench(pi: ExtensionAPI) {
 
 			if (isBatch) {
 				ctx.ui.notify(
-					`Running ${total} tasks [${runLabel}] with ${selectedModel}\n${"═".repeat(60)}`,
+					`Running ${total} tasks [${runLabel}] with ${effectiveModel}\npython: ${python.exe} (${python.version}, ${python.source})\nbash: ${bash.exe}\n${"═".repeat(60)}`,
 					"info",
 				);
 				ctx.ui.setStatus(STATUS_KEY, `bench: 0/${total} passed | starting...`);
 			}
+
+			// Wall-clock benchmark timing: monotonic, starts immediately before
+			// the first task (workspace prep, inference, tool execution,
+			// verification, cleanup and inter-task gaps all included). Time
+			// waiting before the run started is excluded.
+			const benchStart = performance.now();
+			collector.beginRun();
+			const perTaskMetrics: TaskMetrics[] = [];
 
 			for (let i = 0; i < total; i++) {
 				const task = tasks[i]!;
@@ -329,8 +353,13 @@ export default function terminalBench(pi: ExtensionAPI) {
 					ctx.ui.setStatus(STATUS_KEY, `bench: ${passed}/${i} passed | running ${task.name} (${i + 1}/${total})`);
 				}
 
-				const result = await runSingleTask(pi, ctx, task, selectedModel);
+				const result = await runSingleTask(pi, ctx, task, effectiveModel, bash, python, collector);
 				results.push(result);
+				perTaskMetrics.push({
+					output_tokens: result.output_tokens ?? null,
+					inference_duration_seconds: result.inference_duration_seconds ?? null,
+					tokens_per_second: result.tokens_per_second ?? null,
+				});
 
 				if (result.status === "pass") {
 					passed++;
@@ -380,27 +409,38 @@ export default function terminalBench(pi: ExtensionAPI) {
 				}
 			}
 
+			collector.endRun();
+			// Stop timing after the final task's cleanup (or after the abort break).
+			const benchDurationMs = performance.now() - benchStart;
+			const agg = aggregateRunMetrics(perTaskMetrics);
+
 			if (isBatch) {
 				ctx.ui.setStatus(STATUS_KEY, undefined);
 
 				const ts = new Date().toISOString().replace(/[:.]/g, "-");
 				const resultFile = path.join(RESULTS_DIR, `run-${ts}.json`);
-				const pct = Math.round((passed / total) * 100);
 				writeFileSync(resultFile, JSON.stringify({
-					model: selectedModel,
+					model: effectiveModel,
 					filter: runLabel,
 					timestamp: new Date().toISOString(),
-					summary: { total, passed, failed },
+					summary: {
+						total, passed, failed,
+						duration_ms: Math.round(benchDurationMs),
+						duration_seconds: round3(benchDurationMs / 1000),
+						output_tokens: agg.output_tokens,
+						inference_duration_seconds: round3(agg.inference_duration_seconds),
+						tokens_per_second: round3(agg.tokens_per_second),
+					},
 					results,
 				}, null, 2));
 
 				ctx.ui.notify(
-					`\n${"═".repeat(60)}\n` +
-					`  FINAL SCORE: ${passed}/${total} passed (${pct}%)\n` +
-					`  Model: ${selectedModel}\n` +
-					`  Failed: ${failed}\n` +
-					`  Results: ${resultFile}\n` +
-					`${"═".repeat(60)}`,
+					"\n" + formatFinalSummary({
+						passed, total, model: effectiveModel, failed,
+						durationSeconds: benchDurationMs / 1000,
+						tokensPerSecond: agg.tokens_per_second,
+						resultFile,
+					}),
 					failed === 0 ? "info" : "error",
 				);
 			}
@@ -411,23 +451,8 @@ export default function terminalBench(pi: ExtensionAPI) {
 	pi.registerCommand("bench-doctor", {
 		description: "Check prerequisites for running benchmarks.",
 		handler: async (_args, ctx) => {
-			const allTasks = getAllTasks();
-			const catSummary = CATEGORIES.map((c) => {
-				const n = allTasks.filter(c.match).length;
-				return `  ${c.label}: ${n}`;
-			}).join("\n");
-
-			const script = [
-				"set -e",
-				`echo "python3: $(command -v python3 >/dev/null 2>&1 && python3 --version 2>/dev/null || echo 'not found')"`,
-			].join("; ");
-
-			const result = await pi.exec("bash", ["-lc", script]);
-			const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "(none)";
-			ctx.ui.notify(
-				`${result.stdout.trim()}\nmodel: ${model}\ntasks: ${allTasks.length} total\n${catSummary}`,
-				result.code === 0 ? "info" : "error",
-			);
+			const report = await runDoctorChecks(ctx);
+			ctx.ui.notify(report.text, report.blocking > 0 ? "error" : report.warnings > 0 ? "warning" : "info");
 		},
 	});
 
@@ -455,7 +480,8 @@ export default function terminalBench(pi: ExtensionAPI) {
 			if (!isNaN(runIndex) && runIndex >= 1 && runIndex <= files.length) {
 				const data = JSON.parse(readFileSync(path.join(RESULTS_DIR, files[runIndex - 1]!), "utf-8"));
 				const s = data.summary;
-				const header = `${data.model} — ${s.passed}/${s.total} passed (${Math.round((s.passed / s.total) * 100)}%)\n${data.timestamp}\n${data.filter ? `Filter: ${data.filter}` : "All tasks"}\n`;
+				// Legacy result files lack the metrics fields → rendered as N/A.
+				const header = `${data.model} — ${s.passed}/${s.total} passed (${Math.round((s.passed / s.total) * 100)}%)\n${data.timestamp}\n${data.filter ? `Filter: ${data.filter}` : "All tasks"}\n${formatRunMetricsLine(s)}\n`;
 
 				const passedTasks: string[] = [];
 				const failedTasks: string[] = [];
@@ -489,7 +515,7 @@ export default function terminalBench(pi: ExtensionAPI) {
 					const s = data.summary;
 					const pct = Math.round((s.passed / s.total) * 100);
 					const filter = data.filter ? ` [${data.filter}]` : "";
-					lines.push(`  ${i + 1}. ${data.model}${filter} — ${s.passed}/${s.total} (${pct}%) — ${data.timestamp}`);
+					lines.push(`  ${i + 1}. ${data.model}${filter} — ${s.passed}/${s.total} (${pct}%) — ${data.timestamp} — ${formatRunMetricsLine(s)}`);
 				}
 				ctx.ui.notify(`Recent runs (use /bench-results <N> for details):\n${lines.join("\n")}`, "info");
 			}
@@ -507,96 +533,144 @@ export default function terminalBench(pi: ExtensionAPI) {
 			const allDirs = Array.from(new Set([...activeWorkDirs, ...registryDirs])).filter(isOwnedWorkDir);
 			const perDirReports: string[] = [];
 			for (const dir of allDirs) {
-				await killProcessesInDir(pi, dir).catch(() => {});
+				await killProcessesInDir(dir).catch(() => {});
 				cleanupWorkDir(dir);
 				perDirReports.push(`  swept ${dir}`);
 			}
-			// Broad sweep scoped ONLY to our prefix — catches anything we never
-			// tracked (e.g. if a task failed before registration). Cannot touch
-			// other tools' temp dirs: only `*/pi-bench.*` paths match.
-			const result = await pi.exec("bash", ["-lc", `
-				set +e
-				# Roots: any process with ${WORKDIR_PREFIX}. in its argv or cwd.
-				arg_roots=$(pgrep -f '/${WORKDIR_PREFIX}\\.' 2>/dev/null)
-				cwd_roots=$(lsof -d cwd -Fpn 2>/dev/null | awk '
-					/^p/ { pid = substr($0, 2); next }
-					/^n/ { cwd = substr($0, 2); if (cwd ~ /\\/${WORKDIR_PREFIX}\\./) print pid }
-				')
-				roots=$(printf '%s\\n%s\\n' "$arg_roots" "$cwd_roots" | grep -E '^[0-9]+$' | sort -u)
-				if [ -z "$roots" ]; then
-					echo "No stray ${WORKDIR_PREFIX}.* processes found."
-					exit 0
-				fi
-				# Walk descendants BEFORE killing so orphans don't escape reparenting.
-				all="$roots"
-				frontier="$roots"
-				for _ in 1 2 3 4 5 6 7 8; do
-					[ -z "$frontier" ] && break
-					kids=$(printf '%s\\n' $frontier | xargs -n1 pgrep -P 2>/dev/null | grep -E '^[0-9]+$' | sort -u)
-					[ -z "$kids" ] && break
-					new=$(printf '%s\\n' $kids | grep -vxF -f <(printf '%s\\n' $all) 2>/dev/null)
-					[ -z "$new" ] && break
-					all=$(printf '%s\\n%s\\n' "$all" "$new" | sort -u)
-					frontier="$new"
-				done
-				echo "Killing processes under ${WORKDIR_PREFIX}.* workspaces:"
-				for pid in $all; do
-					cmd=$(ps -p "$pid" -o args= 2>/dev/null)
-					[ -n "$cmd" ] && echo "  PID $pid: $cmd"
-				done
-				printf '%s\\n' $all | xargs kill 2>/dev/null
-				sleep 0.5
-				printf '%s\\n' $all | xargs kill -9 2>/dev/null
-				echo "Killed."
-			`], { timeout: 15000 });
+			// Broad sweep scoped ONLY to our prefix — cannot touch other tools'
+			// temp dirs or unrelated python/node/pi/llama-server processes: only
+			// command lines that literally reference `pi-bench.` match.
+			const strayLines = await killStrayBenchProcesses().catch(() => [] as string[]);
 			const header = perDirReports.length > 0
 				? `Swept ${perDirReports.length} registered workspace(s):\n${perDirReports.join("\n")}\n\n`
 				: "";
-			ctx.ui.notify(header + (result.stdout.trim() || "Cleanup complete."), "info");
+			const body = strayLines.length > 0
+				? `Killed ${strayLines.length} stray pi-bench process(es):\n${strayLines.join("\n")}`
+				: "No stray pi-bench.* processes found.";
+			ctx.ui.notify(header + body, "info");
 		},
 	});
 
 	// ── session_shutdown sweep ─────────────────────────────────────────
-	// Fires on Ctrl+C, Ctrl+D, SIGHUP, SIGTERM. Any task that didn't reach
-	// its Step 7 cleanup (user killed pi mid-run, crash, etc.) would leave
-	// python children orphaned to launchd. Sweep every tracked workspace
-	// plus a broad fallback for anything we never tracked.
 	pi.on("session_shutdown", async () => {
 		const dirs = Array.from(activeWorkDirs);
 		for (const dir of dirs) {
-			await killProcessesInDir(pi, dir).catch(() => {});
+			await killProcessesInDir(dir).catch(() => {});
 			cleanupWorkDir(dir);
 		}
-		try {
-			// Broad fallback — scoped strictly to our prefix. Other tools'
-			// temp dirs (tmp.XXXXXX, homebrew-*, xcode-*) are never touched.
-			await pi.exec("bash", ["-lc", `
-				set +e
-				arg_roots=$(pgrep -f '/${WORKDIR_PREFIX}\\.' 2>/dev/null)
-				cwd_roots=$(lsof -d cwd -Fpn 2>/dev/null | awk '
-					/^p/ { pid = substr($0, 2); next }
-					/^n/ { cwd = substr($0, 2); if (cwd ~ /\\/${WORKDIR_PREFIX}\\./) print pid }
-				')
-				roots=$(printf '%s\\n%s\\n' "$arg_roots" "$cwd_roots" | grep -E '^[0-9]+$' | sort -u)
-				[ -z "$roots" ] && exit 0
-				all="$roots"; frontier="$roots"
-				for _ in 1 2 3 4 5 6 7 8; do
-					[ -z "$frontier" ] && break
-					kids=$(printf '%s\\n' $frontier | xargs -n1 pgrep -P 2>/dev/null | grep -E '^[0-9]+$' | sort -u)
-					[ -z "$kids" ] && break
-					new=$(printf '%s\\n' $kids | grep -vxF -f <(printf '%s\\n' $all) 2>/dev/null)
-					[ -z "$new" ] && break
-					all=$(printf '%s\\n%s\\n' "$all" "$new" | sort -u)
-					frontier="$new"
-				done
-				printf '%s\\n' $all | xargs kill 2>/dev/null
-				sleep 0.3
-				printf '%s\\n' $all | xargs kill -9 2>/dev/null
-			`], { timeout: 5000 });
-		} catch {
-			// Best-effort; shutdown path may close pi.exec early.
-		}
+		// Prefix-scoped fallback for anything we never tracked.
+		await killStrayBenchProcesses().catch(() => {});
 	});
+}
+
+// ── Doctor ──────────────────────────────────────────────────────────────────
+
+async function runDoctorChecks(ctx: any): Promise<{ text: string; blocking: number; warnings: number }> {
+	const lines: string[] = [];
+	let blocking = 0;
+	let warnings = 0;
+	const ok = (s: string) => lines.push(`  [OK]    ${s}`);
+	const warn = (s: string) => { warnings++; lines.push(`  [WARN]  ${s}`); };
+	const err = (s: string) => { blocking++; lines.push(`  [ERROR] ${s}`); };
+
+	// OS / arch / node
+	ok(`OS: ${process.platform} ${process.arch} (node ${process.version})`);
+
+	// Bash
+	const bash = resolveBash();
+	if (bash) {
+		const ver = bashVersion(bash);
+		if (ver) ok(`bash: ${bash.exe} — ${ver} (${bash.source})`);
+		else warn(`bash found at ${bash.exe} but --version failed`);
+	} else {
+		err("No bash shell found. Install Git for Windows or set BENCH_BASH.");
+	}
+
+	// Python
+	const python = detectPython();
+	if (python) {
+		ok(`python: ${python.exe} — ${python.version} (${python.source})`);
+		if (python.realExecutable && python.realExecutable.toLowerCase() !== python.exe.toLowerCase()) {
+			lines.push(`           resolves to ${python.realExecutable}`);
+		}
+		// Python subprocess execution test
+		const r = await runPythonCode(python, "print('py-subprocess-ok')", { timeoutMs: 15000 });
+		if (r.code === 0 && r.stdout.includes("py-subprocess-ok")) ok("python subprocess execution works");
+		else err(`python subprocess failed: ${r.stderr.trim() || r.stdout.trim() || `exit ${r.code}`}`);
+	} else {
+		err("No functional Python 3.10+ found. Tried BENCH_PYTHON, CONDA_PREFIX, py -3, python/python3 on PATH, install dirs. Set BENCH_PYTHON to override.");
+	}
+
+	// Workspace create / write / read / delete
+	let ws: string | null = null;
+	try {
+		ws = createBenchWorkspace();
+		ok(`tmpdir: ${os.tmpdir()}; workspace created: ${ws}`);
+		const probe = path.join(ws, "dir with spaces ünïcodé", "probe.txt");
+		mkdirSync(path.dirname(probe), { recursive: true });
+		writeFileSync(probe, "ünïcodé content ✓");
+		const back = readFileSync(probe, "utf-8");
+		rmSync(ws, { recursive: true, force: true });
+		if (back === "ünïcodé content ✓" && !existsSync(ws)) ok("workspace write/read/delete works (incl. spaces + unicode)");
+		else err("workspace write/read/delete round-trip mismatch");
+	} catch (e) {
+		err(`workspace creation failed: ${(e as Error).message}`);
+		if (ws) { try { rmSync(ws, { recursive: true, force: true }); } catch { /* ignore */ } }
+	}
+
+	// Shell verification test
+	if (bash) {
+		const r = await runTracked(bash.exe, ["-lc", "echo shell-ok"], { timeoutMs: 10000 });
+		if (r.code === 0 && r.stdout.includes("shell-ok")) ok("shell execution works");
+		else err(`shell test failed: ${r.stderr.trim() || `exit ${r.code}`}`);
+	}
+
+	// Process cleanup capability: spawn a sleeper, kill its tree, verify death.
+	{
+		// Direct spawn so we hold the PID immediately.
+		const { spawn } = await import("node:child_process");
+		const py = python;
+		if (py && bash) {
+			const child = spawn(py.exe, [...py.prefixArgs, "-c", "import time; time.sleep(60)"], {
+				detached: process.platform !== "win32", stdio: "ignore", windowsHide: true,
+			});
+			await new Promise((r) => setTimeout(r, 400));
+			let alive = true;
+			try { process.kill(child.pid!, 0); } catch { alive = false; }
+			await killProcessTree(child.pid!);
+			await new Promise((r) => setTimeout(r, 400));
+			let stillAlive = true;
+			try { process.kill(child.pid!, 0); } catch { stillAlive = false; }
+			if (alive && !stillAlive) ok("process-tree cleanup works (spawn → kill tree → dead)");
+			else if (!alive) warn("cleanup test process exited before kill (environment-dependent)");
+			else err("process-tree cleanup FAILED: process survived kill");
+		} else {
+			warn("process cleanup test skipped (missing python or bash)");
+		}
+	}
+
+	// Optional python dependencies used by some verify scripts
+	if (python) {
+		for (const dep of ["pandas", "numpy", "sympy", "word2number"]) {
+			const r = await runPythonCode(python, `import ${dep}`, { timeoutMs: 15000 });
+			if (r.code === 0) ok(`optional dep present: ${dep}`);
+			else warn(`optional dep missing: ${dep} (task will pip-install it at verify time)`);
+		}
+	}
+
+	// Model + task count
+	const model = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : "(none)";
+	ok(`model: ${model}`);
+	ok(`tasks: ${getAllTasks().length} total`);
+	const catSummary = CATEGORIES.map((c) => `  ${c.label}: ${getAllTasks().filter(c.match).length}`).join(", ");
+	lines.push(`           ${catSummary}`);
+
+	const verdict = blocking > 0
+		? `bench-doctor: ${blocking} blocking error(s), ${warnings} warning(s)`
+		: warnings > 0
+			? `bench-doctor: ready (${warnings} warning(s))`
+			: "bench-doctor: all checks passed";
+	return { text: `${verdict}\n${lines.join("\n")}`, blocking, warnings };
 }
 
 // ── Task runner ────────────────────────────────────────────────────────────
@@ -604,36 +678,71 @@ export default function terminalBench(pi: ExtensionAPI) {
 /**
  * Run a single benchmark task using Pi's native agent execution.
  *
- * Instead of spawning a child pi process, we:
- * 1. Set up the workspace with task files
- * 2. Send the instruction as a user message via pi.sendUserMessage()
- * 3. Wait for the agent to finish via ctx.waitForIdle()
- * 4. Run the verification script
- *
- * This means the user sees the agent work exactly like normal Pi usage —
- * thinking, tool calls, file edits, command output — all rendered natively.
- * Escape works to abort. No subprocess management.
+ * 1. Set up the workspace with task files (native mkdtemp)
+ * 2. Snapshot the workspace for recursive change detection (Issue #2 fix)
+ * 3. Send the instruction as a user message via pi.sendUserMessage()
+ * 4. Wait for the agent to finish, with timeout enforcement
+ * 5. Run the verification script through the resolved bash + python
+ * 6. Platform-aware process cleanup
+ */
+/**
+ * Wrapper: resets per-task metrics, runs the task, then attaches the task's
+ * measured duration/tokens/throughput to the result (null when unavailable).
+ * Per-task counters reset here, so consecutive runs never contaminate.
  */
 async function runSingleTask(
 	pi: ExtensionAPI,
 	ctx: any,
 	task: TaskDef,
 	model: string,
+	bash: BashInfo,
+	python: PythonInfo,
+	collector: MetricsCollector,
+): Promise<TaskResult> {
+	collector.beginTask();
+	const result = await runSingleTaskInternal(pi, ctx, task, model, bash, python);
+	const m = collector.taskMetrics();
+	return {
+		...result,
+		duration_seconds: round3(result.duration_ms / 1000),
+		output_tokens: m.output_tokens,
+		inference_duration_seconds: round3(m.inference_duration_seconds),
+		tokens_per_second: round3(m.tokens_per_second),
+	};
+}
+
+async function runSingleTaskInternal(
+	pi: ExtensionAPI,
+	ctx: any,
+	task: TaskDef,
+	model: string,
+	bash: BashInfo,
+	python: PythonInfo,
 ): Promise<TaskResult> {
 	const start = Date.now();
 	const timestamp = new Date().toISOString();
 
-	// Step 1: Create a temp workspace with our distinctive prefix so cleanup
-	// can target only directories we own. Produces $TMPDIR/pi-bench.XXXXXX.
-	const mkdirResult = await pi.exec("bash", ["-lc", `mktemp -d -t ${WORKDIR_PREFIX}`]);
-	const workDir = mkdirResult.stdout.trim();
-
-	if (!workDir || mkdirResult.code !== 0 || !isOwnedWorkDir(workDir)) {
+	// Step 1: Create a temp workspace with native Node APIs. Errors are
+	// reported with the real fs message instead of a generic string.
+	let workDir: string;
+	try {
+		workDir = createBenchWorkspace();
+	} catch (e) {
 		return {
 			task: task.name,
 			status: "error",
 			duration_ms: Date.now() - start,
-			verify_output: "Failed to create temp directory",
+			verify_output: `Workspace creation failed: ${(e as Error).message}`,
+			model,
+			timestamp,
+		};
+	}
+	if (!isOwnedWorkDir(workDir)) {
+		return {
+			task: task.name,
+			status: "error",
+			duration_ms: Date.now() - start,
+			verify_output: `Workspace failed prefix guard: ${workDir}`,
 			model,
 			timestamp,
 		};
@@ -651,11 +760,11 @@ async function runSingleTask(
 		writeFileSync(filePath, content);
 	}
 
-	// Fingerprint setup files so we can detect if the agent made any changes
-	const setupFingerprints: Record<string, string> = {};
-	for (const [filename, content] of Object.entries(task.setup_files)) {
-		setupFingerprints[filename] = createHash("md5").update(content).digest("hex");
-	}
+	// Recursive snapshot AFTER setup files — any later creation, modification
+	// or deletion anywhere in the workspace counts as agent activity. This
+	// fixes upstream Issue #2: codegen tasks that only CREATE files no longer
+	// false-fail with "Agent made no changes".
+	const beforeSnapshot = snapshotDir(workDir);
 
 	// Step 3: Send the task instruction as a user message.
 	// Use deliverAs: "followUp" so it queues properly if the agent is still finishing.
@@ -696,16 +805,11 @@ async function runSingleTask(
 		if (Date.now() - start > taskTimeout) timedOut = true;
 	}
 
-	// Process timeout: a command the model ran likely hung (e.g. running
-	// tests on buggy code with an infinite loop).  Kill the hung process
-	// and tell the model what happened so it can fix the code and retry.
-	// Keep waiting — don't end the task yet.
+	// Process timeout: a command the model ran likely hung. Kill the hung
+	// process tree (platform-aware, scoped to this workspace) and tell the
+	// model what happened so it can fix the code and retry.
 	if (timedOut) {
 		// Queue the steer message BEFORE killing the process.
-		// "steer" messages are held while a tool call is active and
-		// delivered the instant it finishes.  By queuing first, the
-		// model sees the timeout explanation immediately after the
-		// empty tool result — no gap where it's confused by "(no output)".
 		pi.sendUserMessage(
 			[
 				`[Benchmark] The command you just ran was killed because it exceeded the ${Math.round(taskTimeout / 1000)}s time limit.`,
@@ -715,7 +819,7 @@ async function runSingleTask(
 			{ deliverAs: "steer" },
 		);
 
-		await killProcessesInDir(pi, workDir);
+		await killProcessesInDir(workDir).catch(() => {});
 
 		// Give the model more time to fix the code and re-run tests.
 		// Extended timeout = 2x the original task timeout.
@@ -729,7 +833,7 @@ async function runSingleTask(
 
 		// If we hit the extended timeout, the model is truly stuck.
 		if (Date.now() > extendedDeadline && (!ctx.isIdle() || ctx.hasPendingMessages())) {
-			await killProcessesInDir(pi, workDir);
+			await killProcessesInDir(workDir).catch(() => {});
 			cleanupWorkDir(workDir);
 			return {
 				task: task.name,
@@ -746,7 +850,7 @@ async function runSingleTask(
 
 	// Check if user aborted
 	if (ctx.signal?.aborted) {
-		await killProcessesInDir(pi, workDir);
+		await killProcessesInDir(workDir).catch(() => {});
 		cleanupWorkDir(workDir);
 		return {
 			task: task.name,
@@ -758,26 +862,12 @@ async function runSingleTask(
 		};
 	}
 
-	// Step 5: Check if the agent actually modified any files.
-	// If nothing changed, the agent failed to do its job (e.g. connection errors).
-	let filesChanged = false;
-	for (const [filename, originalHash] of Object.entries(setupFingerprints)) {
-		const filePath = path.join(workDir, filename);
-		if (existsSync(filePath)) {
-			const currentHash = createHash("md5").update(readFileSync(filePath)).digest("hex");
-			if (currentHash !== originalHash) {
-				filesChanged = true;
-				break;
-			}
-		} else {
-			// File was deleted — that counts as a change
-			filesChanged = true;
-			break;
-		}
-	}
+	// Step 5: Recursive change detection (created / modified / deleted).
+	const afterSnapshot = snapshotDir(workDir);
+	const diff = diffSnapshots(beforeSnapshot, afterSnapshot);
 
-	if (!filesChanged) {
-		await killProcessesInDir(pi, workDir);
+	if (!diff.any) {
+		await killProcessesInDir(workDir).catch(() => {});
 		cleanupWorkDir(workDir);
 		return {
 			task: task.name,
@@ -790,20 +880,27 @@ async function runSingleTask(
 	}
 
 	// Step 6: Run verification — even if we timed out, the agent may have
-	// applied the fix before the timeout.  Give it credit if tests pass.
-	const verifyCmd = task.verify.replace(/\$BENCH_WORK_DIR/g, workDir);
-	const verifyResult = await pi.exec("bash", ["-lc", verifyCmd], { timeout: 30000 });
+	// applied the fix before the timeout. Give it credit if tests pass.
+	const verifyCmd = buildVerifyCommand(task.verify, workDir, python);
+	const verifyResult = await runTracked(bash.exe, ["-lc", verifyCmd], {
+		timeoutMs: VERIFY_TIMEOUT_MS,
+		signal: ctx.signal,
+	});
 	const verifyOutput = `${verifyResult.stdout}\n${verifyResult.stderr}`.trim();
 
 	// Step 7: Cleanup
-	await killProcessesInDir(pi, workDir);
+	await killProcessesInDir(workDir).catch(() => {});
 	cleanupWorkDir(workDir);
+
+	const changeNote =
+		`[changed: ${diff.created.length} created, ${diff.modified.length} modified, ${diff.deleted.length} deleted]`;
+	const output = `${verifyOutput}\n${changeNote}`.trim();
 
 	return {
 		task: task.name,
 		status: verifyResult.code === 0 ? "pass" : "fail",
 		duration_ms: Date.now() - start,
-		verify_output: verifyOutput.slice(0, 500),
+		verify_output: output.slice(0, 500),
 		model,
 		timestamp,
 	};
