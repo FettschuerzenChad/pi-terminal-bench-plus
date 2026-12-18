@@ -21,10 +21,12 @@ import {
 	type PythonInfo,
 } from "./platform.ts";
 import {
+	METRICS_SCHEMA_VERSION,
 	MetricsCollector,
 	aggregateRunMetrics,
 	formatFinalSummary,
 	formatRunMetricsLine,
+	formatTaskMetricsSuffix,
 	round3,
 	type TaskMetrics,
 } from "./metrics.ts";
@@ -34,6 +36,10 @@ const TASKS_DIR = path.join(PACKAGE_DIR, "tasks");
 // HOME is unset on native Windows; USERPROFILE is the equivalent.
 const STATE_DIR = path.join(process.env.HOME ?? process.env.USERPROFILE ?? ".", ".pi", "agent", "pi-terminal-bench");
 const RESULTS_DIR = path.join(STATE_DIR, "results");
+// Metrics snapshot of the most recent benchmark run, consumed by /bench-doctor
+// to distinguish VERIFIED backend timing support from runtime-dependent
+// support. Best-effort; never blocks a run.
+const LAST_RUN_METRICS_FILE = path.join(STATE_DIR, "last-run-metrics.json");
 const STATUS_KEY = "terminal-bench";
 
 // All benchmark workspaces are named with this prefix so cleanup can target
@@ -59,11 +65,19 @@ interface TaskResult {
 	verify_output: string;
 	model: string;
 	timestamp: string;
-	// New metrics (null when unavailable; legacy JSON files simply lack them).
+	// Metrics schema v2 (null when unavailable; legacy JSON files simply lack them).
 	duration_seconds?: number | null;
 	output_tokens?: number | null;
+	generation_output_tokens?: number | null;
+	prompt_processing_duration_seconds?: number | null;
+	generation_duration_seconds?: number | null;
 	inference_duration_seconds?: number | null;
+	generation_tokens_per_second?: number | null;
+	inference_tokens_per_second?: number | null;
+	effective_tokens_per_second?: number | null;
+	/** Backward-compatible alias of inference_tokens_per_second (retained meaning). */
 	tokens_per_second?: number | null;
+	metrics_metadata?: unknown;
 }
 
 // Category definitions
@@ -202,6 +216,13 @@ export default function terminalBench(pi: ExtensionAPI) {
 	});
 	pi.on("message_end", async (event: any) => {
 		collector.onAssistantMessage(event.message);
+	});
+	// Raw parsed provider stream events: the llama-server adapter extracts the
+	// authoritative `timings` block (predicted_n/predicted_ms, prompt_n/prompt_ms)
+	// from the final chunk of each response. Provider-independent — chunks from
+	// other providers simply match no adapter and are ignored.
+	pi.on("provider_stream_event", async (event: any) => {
+		collector.onProviderStreamEvent(event);
 	});
 
 	// ── /bench-list ──────────────────────────────────────────────────────
@@ -353,13 +374,9 @@ export default function terminalBench(pi: ExtensionAPI) {
 					ctx.ui.setStatus(STATUS_KEY, `bench: ${passed}/${i} passed | running ${task.name} (${i + 1}/${total})`);
 				}
 
-				const result = await runSingleTask(pi, ctx, task, effectiveModel, bash, python, collector);
+				const { result, metrics } = await runSingleTask(pi, ctx, task, effectiveModel, bash, python, collector);
 				results.push(result);
-				perTaskMetrics.push({
-					output_tokens: result.output_tokens ?? null,
-					inference_duration_seconds: result.inference_duration_seconds ?? null,
-					tokens_per_second: result.tokens_per_second ?? null,
-				});
+				perTaskMetrics.push(metrics);
 
 				if (result.status === "pass") {
 					passed++;
@@ -382,6 +399,9 @@ export default function terminalBench(pi: ExtensionAPI) {
 				}
 
 				// Show verification output (test results)
+				// Per-task throughput line (N/A when measurements unavailable).
+				assessment += `\n\n  Metrics: ${formatTaskMetricsSuffix(result as unknown as Record<string, unknown>)}`;
+
 				if (result.verify_output) {
 					assessment += `\n\n  Verification:\n`;
 					for (const vline of result.verify_output.split("\n").slice(0, 15)) {
@@ -411,8 +431,22 @@ export default function terminalBench(pi: ExtensionAPI) {
 
 			collector.endRun();
 			// Stop timing after the final task's cleanup (or after the abort break).
+			// performance.now() is a monotonic high-resolution clock.
 			const benchDurationMs = performance.now() - benchStart;
-			const agg = aggregateRunMetrics(perTaskMetrics);
+			const agg = aggregateRunMetrics(perTaskMetrics, benchDurationMs / 1000);
+
+			// Persist a metrics snapshot for /bench-doctor capability reporting
+			// (single-task runs included). Best-effort — never blocks the run.
+			try {
+				mkdirSync(STATE_DIR, { recursive: true });
+				writeFileSync(LAST_RUN_METRICS_FILE, JSON.stringify({
+					model: effectiveModel,
+					timestamp: new Date().toISOString(),
+					runLabel,
+					taskCount: total,
+					metrics: agg,
+				}, null, 2));
+			} catch { /* best-effort */ }
 
 			if (isBatch) {
 				ctx.ui.setStatus(STATUS_KEY, undefined);
@@ -428,8 +462,17 @@ export default function terminalBench(pi: ExtensionAPI) {
 						duration_ms: Math.round(benchDurationMs),
 						duration_seconds: round3(benchDurationMs / 1000),
 						output_tokens: agg.output_tokens,
+						generation_output_tokens: agg.generation_output_tokens,
+						prompt_processing_duration_seconds: round3(agg.prompt_processing_duration_seconds),
+						generation_duration_seconds: round3(agg.generation_duration_seconds),
 						inference_duration_seconds: round3(agg.inference_duration_seconds),
+						generation_tokens_per_second: round3(agg.generation_tokens_per_second),
+						inference_tokens_per_second: round3(agg.inference_tokens_per_second),
+						effective_tokens_per_second: round3(agg.effective_tokens_per_second),
+						// Backward compatibility: same value/meaning as before (inference tps).
 						tokens_per_second: round3(agg.tokens_per_second),
+						metrics_schema_version: METRICS_SCHEMA_VERSION,
+						metrics_metadata: agg.metrics_metadata,
 					},
 					results,
 				}, null, 2));
@@ -438,7 +481,10 @@ export default function terminalBench(pi: ExtensionAPI) {
 					"\n" + formatFinalSummary({
 						passed, total, model: effectiveModel, failed,
 						durationSeconds: benchDurationMs / 1000,
-						tokensPerSecond: agg.tokens_per_second,
+						outputTokens: agg.output_tokens,
+						generationTps: agg.generation_tokens_per_second,
+						inferenceTps: agg.inference_tokens_per_second,
+						effectiveTps: agg.effective_tokens_per_second,
 						resultFile,
 					}),
 					failed === 0 ? "info" : "error",
@@ -489,7 +535,8 @@ export default function terminalBench(pi: ExtensionAPI) {
 				for (const r of data.results) {
 					const tag = r.status === "pass" ? "PASS" : r.status === "timeout" ? "TIME" : "FAIL";
 					const dur = r.duration_ms < 1000 ? `${r.duration_ms}ms` : `${Math.round(r.duration_ms / 1000)}s`;
-					const line = `  [${tag}] ${r.task} (${dur})`;
+					// Per-task throughput suffix; legacy files lack metrics fields → N/A.
+					const line = `  [${tag}] ${r.task} (${dur}) — ${formatTaskMetricsSuffix(r as unknown as Record<string, unknown>)}`;
 
 					if (r.status === "pass") {
 						passedTasks.push(line);
@@ -564,6 +611,25 @@ export default function terminalBench(pi: ExtensionAPI) {
 }
 
 // ── Doctor ──────────────────────────────────────────────────────────────────
+
+/** Read the last-run metrics snapshot for /bench-doctor (null when absent/corrupt). */
+function readLastRunMetrics(): {
+	timestamp?: string;
+	runLabel?: string;
+	metrics?: {
+		generation_tokens_per_second?: number | null;
+		inference_tokens_per_second?: number | null;
+		effective_tokens_per_second?: number | null;
+		metrics_metadata?: { generation_timing_source?: string | null };
+	};
+} | null {
+	try {
+		if (!existsSync(LAST_RUN_METRICS_FILE)) return null;
+		return JSON.parse(readFileSync(LAST_RUN_METRICS_FILE, "utf-8"));
+	} catch {
+		return null;
+	}
+}
 
 async function runDoctorChecks(ctx: any): Promise<{ text: string; blocking: number; warnings: number }> {
 	const lines: string[] = [];
@@ -658,6 +724,34 @@ async function runDoctorChecks(ctx: any): Promise<{ text: string; blocking: numb
 		}
 	}
 
+	// Metrics capabilities — reported separately from pass/warn checks:
+	// capability support is not a blocking prerequisite, and backend timing
+	// availability is never inferred from the provider name alone. It is
+	// either VERIFIED from the most recent benchmark run's collected data or
+	// flagged runtime-dependent.
+	lines.push("Metrics:");
+	lines.push(`  Output token accounting: AVAILABLE (provider usage via message_end; provider-dependent)`);
+	const lastRun = readLastRunMetrics();
+	const genVerified = lastRun?.metrics?.generation_tokens_per_second != null && lastRun.metrics?.metrics_metadata?.generation_timing_source != null;
+	const genSource = lastRun?.metrics?.metrics_metadata?.generation_timing_source ?? null;
+	const api: string | undefined = ctx?.model?.api;
+	const adapterApplicable = api === "openai-completions" || api === "openai-responses";
+	if (genVerified) {
+		lines.push(`  Generation timing:       VERIFIED (${genSource}; observed in last run ${lastRun!.timestamp})`);
+		lines.push(`  Prompt timing:           VERIFIED (${genSource}; observed in last run ${lastRun!.timestamp})`);
+	} else if (adapterApplicable) {
+		lines.push(`  Generation timing:       RUNTIME-DEPENDENT (llama-server stream-timings adapter; not verified by a completed run yet)`);
+		lines.push(`  Prompt timing:           RUNTIME-DEPENDENT (llama-server stream-timings adapter)`);
+	} else {
+		lines.push(`  Generation timing:       UNAVAILABLE (no backend timing adapter for api '${api ?? "unknown"}'; benchmark still runs, generation t/s reports N/A)`);
+		lines.push(`  Prompt timing:           UNAVAILABLE (no backend timing adapter)`);
+	}
+	lines.push(`  Inference timing:        AVAILABLE (pi request lifecycle: before_provider_request → message_end)`);
+	lines.push(`  Effective timing:        AVAILABLE (monotonic performance.now wall clock)`);
+	if (lastRun) {
+		lines.push(`  Last run: ${lastRun.timestamp} [${lastRun.runLabel}] gen=${lastRun.metrics?.generation_tokens_per_second ?? "N/A"} inf=${lastRun.metrics?.inference_tokens_per_second ?? "N/A"} eff=${lastRun.metrics?.effective_tokens_per_second ?? "N/A"} t/s`);
+	}
+
 	// Model + task count
 	const model = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : "(none)";
 	ok(`model: ${model}`);
@@ -686,9 +780,11 @@ async function runDoctorChecks(ctx: any): Promise<{ text: string; blocking: numb
  * 6. Platform-aware process cleanup
  */
 /**
- * Wrapper: resets per-task metrics, runs the task, then attaches the task's
- * measured duration/tokens/throughput to the result (null when unavailable).
+ * Wrapper: resets per-task metrics, runs the task with a monotonic wall-clock
+ * measurement, then attaches the task's measured duration/tokens/three
+ * throughputs to the result (null when unavailable).
  * Per-task counters reset here, so consecutive runs never contaminate.
+ * Returns the raw (unrounded) TaskMetrics for aggregation plus the JSON result.
  */
 async function runSingleTask(
 	pi: ExtensionAPI,
@@ -698,17 +794,29 @@ async function runSingleTask(
 	bash: BashInfo,
 	python: PythonInfo,
 	collector: MetricsCollector,
-): Promise<TaskResult> {
+): Promise<{ result: TaskResult; metrics: TaskMetrics }> {
 	collector.beginTask();
+	// Monotonic high-resolution wall clock for effective throughput.
+	const wallStart = performance.now();
 	const result = await runSingleTaskInternal(pi, ctx, task, model, bash, python);
-	const m = collector.taskMetrics();
-	return {
+	const wallSeconds = (performance.now() - wallStart) / 1000;
+	const m = collector.taskMetrics(wallSeconds);
+	const jsonResult: TaskResult = {
 		...result,
 		duration_seconds: round3(result.duration_ms / 1000),
 		output_tokens: m.output_tokens,
+		generation_output_tokens: m.generation_output_tokens,
+		prompt_processing_duration_seconds: round3(m.prompt_processing_duration_seconds),
+		generation_duration_seconds: round3(m.generation_duration_seconds),
 		inference_duration_seconds: round3(m.inference_duration_seconds),
+		generation_tokens_per_second: round3(m.generation_tokens_per_second),
+		inference_tokens_per_second: round3(m.inference_tokens_per_second),
+		effective_tokens_per_second: round3(m.effective_tokens_per_second),
+		// Backward compatibility: same value/meaning as before (inference tps).
 		tokens_per_second: round3(m.tokens_per_second),
+		metrics_metadata: m.metrics_metadata,
 	};
+	return { result: jsonResult, metrics: m };
 }
 
 async function runSingleTaskInternal(
