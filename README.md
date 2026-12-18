@@ -1,4 +1,4 @@
-# pi-terminal-bench
+# pi-terminal-bench+
 
 68 coding tasks for [pi](https://shittycodingagent.ai). No Docker, no frameworks, no API keys — just the pi CLI and Python 3.10+. You watch the agent work in real time.
 
