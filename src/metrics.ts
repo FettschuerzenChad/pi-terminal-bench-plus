@@ -157,6 +157,11 @@ export function fmt3(value: number | null | undefined): string {
 	return value == null || !Number.isFinite(value) ? "N/A" : value.toFixed(3);
 }
 
+/** Exactly one decimal place ("%.1f"), or "N/A" for null/undefined. */
+export function fmt1(value: number | null | undefined): string {
+	return value == null || !Number.isFinite(value) ? "N/A" : value.toFixed(1);
+}
+
 /** Round to 3 decimals for JSON storage (keeps JSON numbers, trims float noise). */
 export function round3(value: number | null | undefined): number | null {
 	return value == null || !Number.isFinite(value) ? null : Math.round(value * 1000) / 1000;
@@ -174,7 +179,7 @@ export interface FinalSummaryInput {
 
 /**
  * Final benchmark summary block. The two new lines ("Duration:" and
- * "Token/seconds:") sit immediately after "Failed:" and before "Results:".
+ * "Tokens/second:") sit immediately after "Failed:" and before "Results:".
  */
 export function formatFinalSummary(input: FinalSummaryInput): string {
 	const pct = Math.round((input.passed / input.total) * 100);
@@ -184,7 +189,7 @@ export function formatFinalSummary(input: FinalSummaryInput): string {
 		`  Model: ${input.model}\n` +
 		`  Failed: ${input.failed}\n` +
 		`  Duration: ${fmt3(input.durationSeconds)} seconds\n` +
-		`  Token/seconds: ${fmt3(input.tokensPerSecond)}\n` +
+		`  Tokens/second: ${fmt1(input.tokensPerSecond)}\n` +
 		`  Results: ${input.resultFile}\n` +
 		`${"═".repeat(60)}`
 	);
@@ -194,5 +199,5 @@ export function formatFinalSummary(input: FinalSummaryInput): string {
 export function formatRunMetricsLine(summary: Record<string, unknown> | undefined): string {
 	const dur = summary ? (summary.duration_seconds as number | null | undefined) : undefined;
 	const tps = summary ? (summary.tokens_per_second as number | null | undefined) : undefined;
-	return `Duration: ${fmt3(typeof dur === "number" ? dur : null)}s, Token/seconds: ${fmt3(typeof tps === "number" ? tps : null)}`;
+	return `Duration: ${fmt3(typeof dur === "number" ? dur : null)}s, Tokens/second: ${fmt1(typeof tps === "number" ? tps : null)}`;
 }

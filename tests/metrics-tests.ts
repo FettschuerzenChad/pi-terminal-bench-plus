@@ -51,16 +51,16 @@ console.log("\n== final summary layout ==");
 	});
 	const lines = block.split("\n");
 	check("Duration line directly after Failed", lines[3].startsWith("  Failed:") && lines[4].startsWith("  Duration:"));
-	check("Token/seconds between Duration and Results", lines[5].startsWith("  Token/seconds:") && lines[6].startsWith("  Results:"));
+	check("Tokens/second between Duration and Results", lines[5].startsWith("  Tokens/second:") && lines[6].startsWith("  Results:"));
 	check("Duration 3 decimals + 'seconds' suffix", lines[4] === "  Duration: 1842.573 seconds", lines[4]);
-	check("Token/seconds 3 decimals", lines[5] === "  Token/seconds: 42.817", lines[5]);
+	check("Tokens/second 1 decimal", lines[5] === "  Tokens/second: 42.8", lines[5]);
 	check("score line preserved", lines[1] === "  FINAL SCORE: 58/68 passed (85%)", lines[1]);
 
 	const na = formatFinalSummary({
 		passed: 1, total: 2, model: "m", failed: 1,
 		durationSeconds: null, tokensPerSecond: null, resultFile: "R.json",
 	});
-	check("N/A when unavailable", na.includes("  Duration: N/A seconds") && na.includes("  Token/seconds: N/A"));
+	check("N/A when unavailable", na.includes("  Duration: N/A seconds") && na.includes("  Tokens/second: N/A"));
 }
 
 // ── 3. Single task: multiple LLM requests, usage from provider ──────────────
@@ -232,12 +232,12 @@ console.log("\n== JSON + backward compat ==");
 
 	// Legacy file without new fields: formatter must yield N/A, not crash.
 	const legacy = formatRunMetricsLine({ total: 5, passed: 4, failed: 1 });
-	check("legacy summary -> N/A", legacy === "Duration: N/As, Token/seconds: N/A", legacy);
+	check("legacy summary -> N/A", legacy === "Duration: N/As, Tokens/second: N/A", legacy);
 	const legacyTask = { task: "t", status: "pass", duration_ms: 1234 } as any;
 	check("legacy task lacks new fields", legacyTask.duration_seconds === undefined && legacyTask.tokens_per_second === undefined);
 	// New-style summary line renders values.
 	const modern = formatRunMetricsLine({ duration_seconds: 12.5, tokens_per_second: 33.3333 });
-	check("modern summary line", modern === "Duration: 12.500s, Token/seconds: 33.333", modern);
+	check("modern summary line", modern === "Duration: 12.500s, Tokens/second: 33.3", modern);
 }
 
 // ── 11. Failed/timeout task keeps partial measurements ─────────────────────
